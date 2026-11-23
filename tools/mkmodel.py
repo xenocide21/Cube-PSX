@@ -13,7 +13,11 @@ Pack layout (little endian):
          ntri0 x {u8 a,b,c, u8 u0,v0,u1,v1,u2,v2}, then ntri1 x same (LOD 1)
          nframes x nverts x int8[3]    (x,y,z in the PS model space: x right, y down, z forward), padded to 4
          flags bit 0 (hud guns): nframes x ntri0 x u16 triangle draw order, far to near, padded to 4
-         8192 bytes 4bpp skin, 32 bytes CLUT
+         flags bits 8-15: vertices the far-detail triangles use (they come first; 0 = all)
+         flags bit 4: u16 ntri2, u16 nverts2 after the clips, and ntri2 more triangles after LOD 1 (distant detail; its
+                      vertices come first of all)
+         flags bit 2: nverts x int8[3] vertex normals (rest pose, unit = 127), padded to 4
+         8192 bytes 4bpp skin, 32 bytes CLUT (flags bit 3: four CLUTs, 128 bytes; each triangle's u0 bit 7 + 2 * v0 bit 7 picks one)
 Clip order: IDLE WALK ATTACK PAIN DEATH0 DEATH1 DEATH2 (unused = count 0)
 """
 import sys, os, struct, heapq, math
@@ -26,13 +30,14 @@ from PIL import Image
 PK = '/home/claude/cube_tgz/cube/packages/models/'
 
 # name, path, cube scale arg, grounded, tris LOD0, tris LOD1, clips[(first, range, count)] x7
-STD = [(0, 40, 4), (40, 6, 6), (46, 8, 4), (54, 4, 2), (178, 6, 3), (184, 6, 3), (190, 8, 4)]
+STD = [(0, 40, 2), (40, 6, 6), (46, 8, 4), (54, 4, 2), (178, 6, 3), (184, 6, 3), (178, 6, 3)]    # 20 stored frames; the third death
+# shares the first's frames (RAM: the eight monsters at 240 triangles have to fit in about 50 KB more than before)
 PIG = [(0, 1, 1), (1, 15, 6), (51, 19, 5), (32, 18, 4), (137, 28, 6), (137, 28, 6), (137, 28, 6)]
 ONE = [(0, 1, 1)] + [(0, 0, 0)] * 6
 GUN = [(6, 1, 1), (7, 18, 9)] + [(0, 0, 0)] * 5      # Cube: drawhudmodel(6,1) idle, drawhudmodel(7,18) fire
 
 def monster(n, ms, hi, lo, clips=STD, k=1.0):
-    return dict(name=n, path=PK + 'monster/%s/' % n, scale=ms / 10.0 * k, ground=True, hi=hi, lo=lo, clips=clips)
+    return dict(name=n, path=PK + 'monster/%s/' % n, scale=ms / 10.0 * k, ground=True, hi=hi, lo=lo, lo2=MT2, clips=clips, mc=True)
 def item(n, hi):
     return dict(name=n, path=PK + n + '/', scale=1.0, ground=False, hi=hi, lo=hi, clips=ONE)
 PISTOL_CLIPS = [(0, 1, 1), (1, 4, 9)] + [(0, 0, 0)] * 5     # idle; fire: 9 stored frames over 4 x 100 ms
@@ -65,9 +70,10 @@ def mapmodel(i):
 def sphere_spec(name='explosion', swap=None):
     return dict(name=name, swap=swap, gen='sphere', path=PK, skin='/home/claude/cube_tgz/cube/data/explosion.jpg', scale=1.0, ground=False, hi=80, lo=80, clips=ONE)
 
+MT0, MT1, MT2 = 240, 90, 40     # monster triangles: near / far / distant detail
 MODELS = [
-    monster('ogro', 10, 110, 50), monster('rhino', 8, 110, 50), monster('rat', 14, 110, 50), monster('slith', 18, 110, 50),
-    monster('bauul', 24, 110, 50), monster('hellpig', 12, 90, 40, PIG, 32.0), monster('knight', 18, 110, 50), monster('goblin', 13, 110, 50),
+    monster('ogro', 10, MT0, MT1), monster('rhino', 8, MT0, MT1), monster('rat', 14, MT0, MT1), monster('slith', 18, MT0, MT1),
+    monster('bauul', 24, MT0, MT1), monster('hellpig', 12, MT0, MT1, PIG, 32.0), monster('knight', 18, MT0, MT1), monster('goblin', 13, MT0, MT1),
     item('shells', 36), item('bullets', 70), item('rockets', 90), item('rrounds', 40), item('health', 60), item('boost', 70),
     item('g_armour', 60), item('y_armour', 60), item('quad', 80),
     gun('fist', 'fist', 9999), gun('shotg', 'shotg', 9999), gun('chaing', 'chaing', 9999), gun('rocket', 'rocket', 9999), gun('rifle', 'rifle', 9999),
@@ -80,7 +86,8 @@ def sample(first, rng, count):
     if count == 1: return [first]
     return [first + int(round(i * (rng - 1) / (count - 1))) for i in range(count)]
 
-def decimate(P, tris, targets):
+RIMW = 20.0
+def decimate(P, tris, targets, keep=0.6, seam=None):
     """P: (F,V,3) positions per sample frame; tris: list of (a,b,c) corner xyz indices (+ payload kept alongside).
     Returns {target: [tri index list kept with remapped vertices]}"""
     F, V, _ = P.shape
@@ -95,6 +102,21 @@ def decimate(P, tris, targets):
                 K = np.outer(pl, pl) * ar
                 for v in (a, b, c): Q[f, v] += K
     faceplanes([t for t in tris])
+    # open edges (an edge only one triangle uses): md2 parts are open shells that overlap their neighbours, so their rims
+    # must stay where they are - a plane through each rim edge, square to its face, heavily weighted
+    ec = {}
+    for ti, (a, b, c) in enumerate(tris):
+        for e in ((a, b), (b, c), (c, a)): ec.setdefault((min(e), max(e)), []).append((ti, e))
+    for (u, w), lst in ec.items():
+        if len(lst) != 1: continue
+        ti, (ea, eb) = lst[0]; a, b, c = tris[ti]
+        for f in range(F):
+            n = np.cross(P[f, b] - P[f, a], P[f, c] - P[f, a]); e = P[f, eb] - P[f, ea]
+            m = np.cross(e, n); lm = np.linalg.norm(m)
+            if lm < 1e-9: continue
+            m /= lm; d = -np.dot(m, P[f, ea]); pl = np.append(m, d)
+            K = np.outer(pl, pl) * float(np.dot(e, e)) * RIMW
+            Q[f, ea] += K; Q[f, eb] += K
     alive = [True] * V
     cur = [list(t) for t in tris]                   # current vertex ids of each tri
     tri_alive = [True] * len(tris)
@@ -102,6 +124,16 @@ def decimate(P, tris, targets):
     for i, t in enumerate(cur):
         for v in t: vt[v].add(i)
     ver = [0] * V
+    # connected pieces (md2 models are built from separate parts: arms, spikes, armour plates): a collapse may not
+    # take a piece below its share of the target, or small parts vanish whole
+    par = list(range(V))
+    def fnd(x):
+        while par[x] != x: par[x] = par[par[x]]; x = par[x]
+        return x
+    for a, b, c in tris: par[fnd(b)] = fnd(a); par[fnd(c)] = fnd(a)
+    comp = [fnd(t[0]) for t in tris]; n0 = {}
+    for k in comp: n0[k] = n0.get(k, 0) + 1
+    alive_c = dict(n0); floor = {}
 
     def nbrs(v):
         s = set()
@@ -115,6 +147,7 @@ def decimate(P, tris, targets):
         h = np.concatenate([P[:, b], np.ones((F, 1))], axis=1)
         c = float(np.einsum('fi,fij,fj->', h, Qs, h))
         c += 0.02 * float(((P[:, a] - P[:, b]) ** 2).sum())
+        if seam is not None and seam[a]: c = c * 4 + 1.0             # texture seams: moving one stretches the skin
         # reject folds
         for i in vt[a]:
             t = cur[i]
@@ -136,10 +169,18 @@ def decimate(P, tris, targets):
     out = {}
     count = lambda: sum(1 for i, ok in enumerate(tri_alive) if ok)
     ntri = count()
+    N0 = len(tris)
     for tgt in sorted(targets, reverse=True):
+        floor = {k: max(2, int(n * tgt / N0 * keep)) for k, n in n0.items()}
+        skipped = []
         while ntri > tgt and heap:
             c, a, b, va, vb = heapq.heappop(heap)
             if not alive[a] or not alive[b] or ver[a] != va or ver[b] != vb: continue
+            gone = {}
+            for i in vt[a]:
+                if b in cur[i]: gone[comp[i]] = gone.get(comp[i], 0) + 1
+            if any(alive_c[k] - g < floor[k] for k, g in gone.items()): skipped.append((c, a, b, va, vb)); continue
+            for k, g in gone.items(): alive_c[k] -= g
             Q[:, b] += Q[:, a]; alive[a] = False; ver[b] += 1
             for i in list(vt[a]):
                 t = cur[i]
@@ -152,8 +193,10 @@ def decimate(P, tris, targets):
             for u in nbrs(b):
                 ver[u] += 0
                 push(u, b); push(b, u)
+        for s in skipped: heapq.heappush(heap, s)
         out[tgt] = [(i, tuple(cur[i])) for i in range(len(cur)) if tri_alive[i]]
     return out
+
 
 def build_sphere(spec):
     phi = (1 + 5 ** 0.5) / 2
@@ -275,11 +318,16 @@ def build(spec):
     sf = sorted(set(np.linspace(0, len(uniq) - 1, min(8, len(uniq))).round().astype(int)))
     P = A[sf]
     tl = [r[0] for r in raw]
-    tg = sorted({spec['hi'], spec['lo']})
+    tg = sorted({spec['hi'], spec['lo']} | ({spec['lo2']} if spec.get('lo2') else set()))
     if len(raw) <= min(tg):
         res = {t: [(i, raw[i][0]) for i in range(len(raw))] for t in tg}
     else:
-        res = decimate(P, tl, tg)
+        seam = np.zeros(A.shape[1], bool); stof = {}
+        for (a, b, c), st3 in raw:
+            for v, t in zip((a, b, c), st3):
+                u = m['st'][t]
+                if stof.setdefault(v, u) != u: seam[v] = True
+        res = decimate(P, tl, tg, seam=seam)
     return m, fr, uniq, A, raw, res, clipinfo, want
 
 def skin(path, swap=None, lift=None, stp=False):
@@ -304,19 +352,30 @@ def emit(spec):
     hi, lo = spec['hi'], spec['lo']
     thi = res[hi] if hi in res else res[max(res)]
     tlo = res[lo] if lo in res else res[min(res)]
-    used = sorted({v for _, t in thi for v in t} | {v for _, t in tlo for v in t})
+    # the far-detail triangles' vertices first: a far model transforms only those (flags bits 8-15 = how many)
+    tl2 = (res[spec['lo2']] if spec['lo2'] in res else res[min(res)]) if spec.get('lo2') else None
+    v2 = sorted({v for _, t in tl2 for v in t}) if tl2 else []
+    vlo = v2 + sorted({v for _, t in tlo for v in t} - set(v2)); used = vlo + sorted({v for _, t in thi for v in t} - set(vlo))
     ren = {v: i for i, v in enumerate(used)}
     allp = A[:, used, :]
     mx = float(np.abs(allp).max()); mscale = max(mx / 127.0, 0.01)
     Qn = np.clip(np.round(allp / mscale), -127, 127).astype(np.int8)
     st = m['st']; W, H = m['sw'], m['sh']
+    mc = spec.get('mc')
+    if mc:
+        import mcskin
+        img = Image.open(spec['path'] + 'skin.jpg').convert('RGB').resize((128, 128), Image.LANCZOS)
+        tuv = [[(st[s_][0] / W * 127, st[s_][1] / H * 127) for s_ in r[1]] for r in raw]
+        midx, mpals, mgroup, _ = mcskin.quantize(img, tuv, [r[1] for r in raw], 4)
+        while len(mpals) < 4: mpals.append(np.zeros((16, 3), np.uint8))
     def rec(i, t):
         o = raw[i]; b = bytearray([ren[t[0]], ren[t[1]], ren[t[2]]])
         for s in o[1]:
             u, v = st[s]; b += bytes([max(0, min(127, int(round(u / W * 127)))), max(0, min(127, int(round(v / H * 127))))])
+        if mc: g = mgroup[i]; b[3] |= (g & 1) << 7; b[4] |= (g >> 1) << 7
         return bytes(b)
     has_order = spec['clips'] is GUN or spec.get('hud')
-    blob = struct.pack('<6H', len(used), len(uniq), len(thi), len(tlo), int(round(mscale * 256)), (1 if has_order else 0) | (2 if spec.get('mapskin') else 0))
+    blob = struct.pack('<6H', len(used), len(uniq), len(thi), len(tlo), int(round(mscale * 256)), (1 if has_order else 0) | (2 if spec.get('mapskin') else 0) | (12 if mc else 0) | ((len(vlo) if len(vlo) < 256 else 0) << 8) | (16 if tl2 else 0))
     fmap = {f: i for i, f in enumerate(uniq)}
     # clips refer to *stored* frame indices: rebuild by position in want
     for (first, cnt, rng) in clipinfo:
@@ -328,8 +387,11 @@ def emit(spec):
     for (first, cnt, rng) in clipinfo:
         sl = want[first:first + cnt]
         for a, b in zip(sl, sl[1:]): assert fmap[b] == fmap[a] + 1, (spec['name'], sl)
+    if tl2: blob += struct.pack('<HH', len(tl2), len(v2))     # flags bit 4: distant detail - triangles, vertices (first)
     for i, t in thi: blob += rec(i, t)
     for i, t in tlo: blob += rec(i, t)
+    if tl2:
+        for i, t in tl2: blob += rec(i, t)
     blob += Qn.tobytes()
     blob += b'\0' * (-len(blob) % 4)
     if has_order:
@@ -343,7 +405,27 @@ def emit(spec):
             order = [i for i in range(len(tl)) if i not in fs] + front
             blob += struct.pack('<%dH' % len(order), *order)
         blob += b'\0' * (-len(blob) % 4)
+    if mc:          # rest-pose vertex normals, area weighted over the near-detail triangles, for gouraud lighting
+        P0 = allp[0]; N = np.zeros_like(P0)
+        for _, t in thi:
+            a, b_, c = ren[t[0]], ren[t[1]], ren[t[2]]; n = np.cross(P0[b_] - P0[a], P0[c] - P0[a])
+            N[a] += n; N[b_] += n; N[c] += n
+        N = N / (np.linalg.norm(N, axis=1, keepdims=True) + 1e-9)
+        # the triangles wind so that (x1-x0)(y2-y0)-(x2-x0)(y1-y0) < 0 on screen is front: make the normals point outwards
+        ctr = P0.mean(0)
+        if np.sum(N * (P0 - ctr)) < 0: N = -N
+        blob += np.clip(np.round(N * 127), -127, 127).astype(np.int8).tobytes(); blob += b'\0' * (-len(blob) % 4)
     # DMA (LoadImage) needs the skin 4-byte aligned
+    if mc:
+        packed = bytearray()
+        px = midx.reshape(-1)
+        for i in range(0, len(px), 2): packed.append((int(px[i]) & 15) | ((int(px[i + 1]) & 15) << 4))
+        def c555(r, g, b):
+            v = (int(r) >> 3) | ((int(g) >> 3) << 5) | ((int(b) >> 3) << 10); return v or 0x0421
+        cl = b''.join(struct.pack('<H', c555(*pal[k])) for pal in mpals[:4] for k in range(16))
+        blob += bytes(packed) + cl
+        q = Image.fromarray(mcskin.preview(midx, mpals[:4], np.zeros_like(midx)).astype(np.uint8))
+        return blob, q, dict(name=spec['name'], verts=len(used), frames=len(uniq), t0=len(thi), t1=len(tlo), size=len(blob), mscale=mscale, ext=(allp.min(axis=(0, 1)), allp.max(axis=(0, 1))))
     sk, clut, q = skin(spec.get('skin') or spec['path'] + 'skin.jpg', spec.get('swap'), spec.get('lift'), spec.get('gen') == 'sphere')
     blob += sk + clut
     return blob, q, dict(name=spec['name'], verts=len(used), frames=len(uniq), t0=len(thi), t1=len(tlo), size=len(blob), mscale=mscale, ext=(allp.min(axis=(0, 1)), allp.max(axis=(0, 1))))

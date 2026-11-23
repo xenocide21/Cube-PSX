@@ -1,6 +1,7 @@
 build/
 out/
-*.bin
-*.cue
-!maps/*.bin
 __pycache__/
+maps/music.xa
+test/*_test
+!test/*_test.c
+rig/*.so

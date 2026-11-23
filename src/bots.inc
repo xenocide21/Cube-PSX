@@ -34,14 +34,29 @@ static int pl_respawn_at;
 
 static int nav_ok(int x, int y) { return nav_on && (unsigned)x < NAVN && (unsigned)y < NAVN && (walk[y * NAVN + x] & 1); }
 static int cfloor(int x, int y) { return world_cell(x, y)->floor; }
+/* the route builder's own copy of the map (floor, ceiling, solid), made once: the flood fill reads these thousands of times */
+static int8_t *nfl, *nce; static uint8_t *nsol, *nbuf; static uint16_t *jq;     /* jq: the slow rebuild's own queue */
+static inline int nfloor(int x, int y) { return (unsigned)x < NAVN && (unsigned)y < NAVN ? nfl[y * NAVN + x] : 127; }
+static inline int nsolid(int x, int y) { return (unsigned)x < NAVN && (unsigned)y < NAVN ? nsol[y * NAVN + x] : 1; }
+/* a rebuild for a moving goal (a flag carrier) runs a slice per tick into nbuf and swaps in when done; until then the
+   bots follow the previous map.  (Whole, it was 4 frames' work in one: a stutter twice a second while you held a flag.) */
+static struct { int active, f, head, tail; } job;
 
 static void nav_init(void) {
 	int x, y, n = world_ssize(), room;
 	uint8_t *mem = world_spare(&room);
 	nav_on = 0;
-	if (!mem || room < (NAVF + 1) * NAVN * NAVN || n > NAVN) return;      /* (quickplay maps are 128 or smaller) */
+	job.active = 0;
+	if (!mem || room < (NAVF + 6) * NAVN * NAVN || n > NAVN) return;      /* (quickplay maps are 128 or smaller) */
 	for (x = 0; x < NAVF; x++) navf[x] = mem + x * NAVN * NAVN;
 	walk = mem + NAVF * NAVN * NAVN; nav_on = 1;
+	nfl = (int8_t *)(walk + NAVN * NAVN); nce = nfl + NAVN * NAVN; nsol = (uint8_t *)(nce + NAVN * NAVN); nbuf = nsol + NAVN * NAVN;
+	jq = (uint16_t *)(nbuf + NAVN * NAVN);                          /* 4096 entries = 8 KB */
+	memset(navf[0], 255, NAVF * NAVN * NAVN);                       /* no map yet: nowhere to go (not whatever was in memory) */
+	for (y = 0; y < NAVN; y++) for (x = 0; x < NAVN; x++) {
+		const Cell *c = world_cell(x, y); int i = y * NAVN + x;
+		nfl[i] = c->floor; nce[i] = c->ceil; nsol[i] = c->type == SOLID_T;
+	}
 	memset(walk, 0, NAVN * NAVN);
 	for (y = 2; y < n - 2 && y < NAVN; y++)
 		for (x = 2; x < n - 2 && x < NAVN; x++) {
@@ -73,18 +88,15 @@ static void nav_init(void) {
 }
 
 /* can you get from cell (ax,ay) to its neighbour (bx,by)?  a step up of a unit at most, any drop */
-static int nav_step(int ax, int ay, int bx, int by) {
-	return nav_ok(bx, by) && cfloor(bx, by) - cfloor(ax, ay) <= 1 && world_cell(bx, by)->ceil - cfloor(ax, ay) >= 5;
+static inline int nav_step(int ax, int ay, int bx, int by) {
+	int a = ay * NAVN + ax, b = by * NAVN + bx;
+	return nav_ok(bx, by) && nfl[b] - nfl[a] <= 1 && nce[b] - nfl[a] >= 5;
 }
 
-static void nav_build(int f, int gx, int gy) {
-	uint8_t *d = navf[f]; int head = 0, tail = 0, i;
-	if (!nav_on) return;
-	memset(d, 255, NAVN * NAVN);
-	nav_goal[f] = gy * NAVN + gx; nav_time[f] = game_ticks;
-	if (!nav_ok(gx, gy)) return;
-	d[gy * NAVN + gx] = 0; navq[tail++ & 4095] = gy * NAVN + gx;
-	while (head != tail) {
+/* breadth-first from the goal outward over the queue navq[head..tail), at most `budget` cells (< 0: all) */
+static void nav_expand(uint8_t *d, uint16_t *navq, int *hp, int *tp, int budget) {
+	int head = *hp, tail = *tp, i;
+	while (head != tail && budget-- != 0) {
 		int c = navq[head++ & 4095], cx = c & (NAVN - 1), cy = c / NAVN, v = d[c], k;
 		static const int8_t dir[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
 		if (v >= 254) continue;
@@ -94,10 +106,10 @@ static void nav_build(int f, int gx, int gy) {
 			/* a drop: a body standing on a ledge overhangs the cells just below its edge, so those are not "walkable" -
 			   from 2 or 3 cells away, over open space no higher than the ledge, you step off and land here */
 			for (j = 2; j <= 3; j++) {
-				int fx2 = cx + dir[k][0] * j, fy2 = cy + dir[k][1] * j, n2 = fy2 * NAVN + fx2, mid = cfloor(nx, ny);
-				if (!nav_ok(fx2, fy2) || d[n2] != 255 || cfloor(fx2, fy2) <= cfloor(cx, cy) + 1) continue;
-				if (world_cell(nx, ny)->type == SOLID_T || mid > cfloor(fx2, fy2)) continue;
-				if (j == 3) { int mx = cx + dir[k][0] * 2, my = cy + dir[k][1] * 2; if (world_cell(mx, my)->type == SOLID_T || cfloor(mx, my) > cfloor(fx2, fy2)) continue; }
+				int fx2 = cx + dir[k][0] * j, fy2 = cy + dir[k][1] * j, n2 = fy2 * NAVN + fx2, mid = nfloor(nx, ny);
+				if (!nav_ok(fx2, fy2) || d[n2] != 255 || nfloor(fx2, fy2) <= nfloor(cx, cy) + 1) continue;
+				if (nsolid(nx, ny) || mid > nfloor(fx2, fy2)) continue;
+				if (j == 3) { int mx = cx + dir[k][0] * 2, my = cy + dir[k][1] * 2; if (nsolid(mx, my) || nfloor(mx, my) > nfloor(fx2, fy2)) continue; }
 				d[n2] = v + j; navq[tail++ & 4095] = n2; break;
 			}
 		}
@@ -105,6 +117,28 @@ static void nav_build(int f, int gx, int gy) {
 		for (i = 0; i < ntp; i++)
 			if (tp_dst[i] == c) { int n = tp_src[i]; if ((walk[n] & 1) && d[n] == 255) { d[n] = v + 1; navq[tail++ & 4095] = n; } }
 	}
+	*hp = head; *tp = tail;
+}
+
+static int nav_seed(uint8_t *d, uint16_t *q, int f, int gx, int gy) {     /* a fresh map toward (gx,gy); 0 = the goal is not walkable */
+	memset(d, 255, NAVN * NAVN);
+	nav_goal[f] = gy * NAVN + gx; nav_time[f] = game_ticks;
+	if (!nav_ok(gx, gy)) return 0;
+	d[gy * NAVN + gx] = 0; q[0] = gy * NAVN + gx;
+	return 1;
+}
+
+static void nav_build(int f, int gx, int gy) {               /* all at once (match start, item runs) */
+	int head = 0, tail = 1;
+	if (!nav_on) return;
+	if (job.active && job.f == f) job.active = 0;                  /* (this one supersedes a slow rebuild of the same map) */
+	if (nav_seed(navf[f], navq, f, gx, gy)) nav_expand(navf[f], navq, &head, &tail, -1);
+}
+
+static void nav_job_run(void) {                              /* each tick: a slice of the moving goal's rebuild */
+	if (!job.active) return;
+	nav_expand(nbuf, jq, &job.head, &job.tail, 400);
+	if (job.head == job.tail) { uint8_t *t = navf[job.f]; navf[job.f] = nbuf; nbuf = t; job.active = 0; }
 }
 
 /* rebuild a moving goal's map when its goal has changed cell, at most twice a second */
@@ -117,7 +151,11 @@ static void nav_goal_at(int f, int x, int y) {
 		}
 	}
 	if (gy * NAVN + gx == nav_goal[f] || game_ticks - nav_time[f] < 30) return;
-	nav_build(f, gx, gy);
+	if (!nav_on) return;
+	if (game_mode != GM_CTF) { nav_build(f, gx, gy); return; }     /* (deathmatch chasers want theirs at once) */
+	if (job.active) return;
+	if (nav_seed(nbuf, jq, f, gx, gy)) { job.active = 1; job.f = f; job.head = 0; job.tail = 1; }
+	else { uint8_t *t = navf[f]; navf[f] = nbuf; nbuf = t; }   /* (an unreachable goal: an empty map, as before) */
 }
 
 static int nav_was_drop;                         /* nav_dir's last answer was a step off a ledge */
@@ -618,6 +656,7 @@ static void quick_human(int pressed) {                  /* the human in pl: back
 static void quick_world(void) {                         /* everyone else */
 	int i;
 	if (match_over || qp_waiting) return;                  /* warm-up: you fly (no-clip); nothing else runs */
+	nav_job_run();
 	for (i = 0; i < nmons; i++) if (mons[i].bot == 1) bot_think(i);
 	bot_teleports();
 	items_respawn();

@@ -428,6 +428,7 @@ slow:
 
 /* ---------- world geometry: Cube's rendercubes.cpp, in PS1 terms ---------- */
 static int vx, vy, vh;                 /* viewer position and eye height (FX) */
+static int look_down = -1;             /* steepest visible downward slope, x256 (-1 = straight down is in view: no limit) */
 static int fwx, fwy, rtx, rty;         /* forward and right unit vectors on the map (4.12) */
 static int render_floor, render_ceil, sky_needed;
 static int skirt;                      /* world-space overlap (PS units) for the square being drawn: about 1.5 pixels at its distance */
@@ -476,11 +477,22 @@ static void wall(int tex, int x1, int y1, int x2, int y2, int size, int b1, int 
 	}
 	th4 = 4 << t->lh;                                   /* texture tile height in quarter cells */
 	if (b1 == b2 && t1 == t2) {                         /* level wall: one quad per vertical repeat of the texture */
-		int top = t1, segs = 0;
+		int top = t1, segs = 0, cap, dx = iabs((x1 << 8) - vx), dy = iabs((y1 << 8) - vy), dd = (dx > dy ? dx : dy) >> 8;
+		/* a far wall gets fewer repeats, the last one stretched over the rest: the cliffs that drop into Facing Cubes' abyss
+		   (31 cells deep, a dozen repeats each) cost more than everything else in view, and far off the fog hides the stretch */
+		cap = dd < 10 ? 12 : dd < 20 ? 4 : 2;
+		if (dbg_flags & 256) cap = 12;                  /* test rig: walls as before (A/B checks) */
+		if (look_down >= 0 && !(dbg_flags & 768)) {      /* (rig: 512 = only this off) */
+			/* nothing below the bottom of the view can show.  The view reaches lowest at the wall's FAR end, so measure from the
+			   farthest any of it can be: its near end plus its length, times 1.5 for a diagonal (the cell distance is the larger
+			   axis only).  Facing Cubes' cliffs are 31 cells deep; seen from a walkway most of that is off screen */
+			int dmax = ((dd + size + 1) * 3) >> 1, lowest = (vh >> 6) - ((dmax * 4 * look_down) >> 8) - 8;   /* quarter cells */
+			if (lowest > b1) { if (lowest >= t1) return; b1 = b2 = lowest; }
+		}
 		while (top > b1) {
 			int idx = top > 0 ? (top - 1) / th4 : -((-top + th4) / th4), tile_top = (idx + 1) * th4, tile_bot = idx * th4;
 			int lo = tile_bot > b1 ? tile_bot : b1, vt, vb;
-			if (++segs >= 12) lo = b1;
+			if (++segs >= cap) lo = b1;
 			vt = ((tile_top - top) * 128) / th4;
 			vb = ((tile_top - lo) * 128) / th4 - 1;
 			if (vb > 127) vb = 127;
@@ -715,7 +727,9 @@ nocorner:
  * One bit per 1/4096 of a turn.  A square spans the half-open range [a1, a2) between its two silhouette corners; two
  * solid squares that share a corner compute the same angle for it, so a wall of them leaves no gap between their ranges. */
 #define OCC_N 4096
-static uint32_t occ[OCC_N / 32];
+/* the occlusion buffer is read for nearly every square the walk visits: it lives in the 1 KB scratchpad, which answers at once
+   where main RAM stalls the CPU on every load (the PlayStation has no data cache).  Nothing else uses the scratchpad. */
+#define occ ((uint32_t *)0x1F800000)
 static int node_count;                         /* test rig: 1 = no occlusion culling, 2 = no merged squares, 4 = log visited squares, 8 = fixed view distance, 16 = no monsters / items */
 void __attribute__((noipa, used)) dbg_log(int a, int b, int c, int d) { (void)a; (void)b; (void)c; (void)d; __asm__ volatile(""); }
 
@@ -969,15 +983,17 @@ static void draw_sky(void) {
 }
 
 /* ---------- 3D models (MD2 converted by tools/mkmodel.py) ---------- */
-#define MDLBUF_SZ (88 * 2048)
+#define MDLBUF_SZ (106 * 2048)            /* monsters at 240 / 90 / 40 triangles with normals: 210 KB of geometry */
 static uint32_t mdlbuf[MDLBUF_SZ / 4];            /* model geometry + animation frames (from MODELS.PAK on the disc) */
 enum { MDL_MON = 0, MDL_ITEM = 8, MDL_GUN = 17, MDL_FX = 22, MDL_FX_ICE = 23, MDL_FX_SLIME = 24, MDL_CARROT = 25, MDL_TELEPORTER = 26, MDL_PROP = 27, MDL_FLAG = 36, MDL_CLIPS = 37, MDL_PISTOL = 38, NUM_MODELS = 39 };
 #define MAXMV 256
 typedef struct {
-	int nv, nf, nt0, nt1, ms;
+	int nv, nv1, nv2, nf, nt0, nt1, nt2, ms;   /* nv1 / nv2: vertices the far / distant triangles use (stored first) */
 	uint8_t clip[7][4];                  /* first, count, range lo, range hi */
-	const uint8_t *tri0, *tri1; const int8_t *fr;
+	const uint8_t *tri0, *tri1, *tri2; const int8_t *fr;
 	const uint16_t *order;               /* hud guns: per stored frame, ntri0 triangle indices far to near (tools/gunorder.py) */
+	const int8_t *nrm;                   /* monsters: rest-pose vertex normals (x127) for gouraud lighting, else 0 */
+	uint32_t clut4[4];                   /* monsters: four 16-colour CLUTs, picked per triangle by u0 bit 7 + 2 * v0 bit 7 */
 	TexInfo tex;
 } Model;
 static Model models[NUM_MODELS];
@@ -997,22 +1013,32 @@ static void models_init(void) {
 		/* skins: models 0-24 in quarter pages 40-64 (texture pages at x 0..447, y 256); the sky takes 65-70.  The rest go
 		   to the free page at (960,256), with their CLUTs after the others on row 241 */
 		Model *m = &models[i]; int slot = i < 25 ? 40 + i : i == MDL_PISTOL ? 71 : 72 + (i - 25), page = slot >> 2, sub = i < 25 || i == MDL_PISTOL ? slot & 3 : i - 25, X, Y, cx = (slot % 40) * 16, cy = 240 + slot / 40;
-		const uint8_t *skin; int nv, nf, nt0, nt1, geom;
+		const uint8_t *skin; int nv, nf, nt0, nt1, nt2 = 0, hd = 40, geom, after;
 		nv = q[0] | (q[1] << 8); nf = q[2] | (q[3] << 8); nt0 = q[4] | (q[5] << 8); nt1 = q[6] | (q[7] << 8);
-		m->nv = nv; m->nf = nf; m->nt0 = nt0; m->nt1 = nt1; m->ms = q[8] | (q[9] << 8);
+		if (q[10] & 16) { nt2 = q[40] | (q[41] << 8); m->nv2 = q[42] | (q[43] << 8); hd = 44; }      /* distant detail */
+		m->nv = nv; m->nf = nf; m->nt0 = nt0; m->nt1 = nt1; m->nt2 = nt2; m->ms = q[8] | (q[9] << 8); m->nv1 = q[11] ? q[11] : nv;
 		memcpy(m->clip, q + 12, 28);
-		geom = (40 + 9 * (nt0 + nt1) + nf * nv * 3 + 3) & ~3;            /* everything before the (word-aligned) skin */
+		after = (hd + 9 * (nt0 + nt1 + nt2) + nf * nv * 3 + 3) & ~3;       /* the triangles and frames */
+		geom = after;                                                       /* everything before the (word-aligned) skin */
 		if (q[10] & 1) geom += (nf * nt0 * 2 + 3) & ~3;                   /* draw orders */
+		if (q[10] & 4) geom += (nv * 3 + 3) & ~3;                         /* vertex normals */
 		skin = q + geom;
 		if (used + geom > sizeof(mdlbuf) || nv > MAXMV) return;
 		memcpy(dst + used, q, geom);
-		m->tri0 = dst + used + 40; m->tri1 = m->tri0 + 9 * nt0; m->fr = (const int8_t *)(m->tri1 + 9 * nt1);
-		m->order = (q[10] & 1) ? (const uint16_t *)(dst + used + ((40 + 9 * (nt0 + nt1) + nf * nv * 3 + 3) & ~3)) : 0;
+		m->tri0 = dst + used + hd; m->tri1 = m->tri0 + 9 * nt0; m->tri2 = m->tri1 + 9 * nt1; m->fr = (const int8_t *)(m->tri2 + 9 * nt2);
+		m->order = (q[10] & 1) ? (const uint16_t *)(dst + used + after) : 0;
+		m->nrm = (q[10] & 4) ? (const int8_t *)(dst + used + after) : 0;
 		used += geom;
 		if (q[10] & 2) continue;                                        /* a map prop: its skin comes with the map's textures */
 		X = i < 25 || i == MDL_PISTOL ? 64 * (page - 10) : 960; Y = 256;
 		tex_load(skin, X, Y, sub, cx, cy);
 		tex_set(&m->tex, X, Y, sub, cx, cy, 0, 0);
+		if (q[10] & 8) {                                                /* monsters: four CLUTs, on VRAM row 254 (64 entries each) */
+			RECT rc; int g;
+			rc.x = i * 64; rc.y = 254; rc.w = 64; rc.h = 1;
+			LoadImage(&rc, (const uint32_t *)(skin + 8192)); DrawSync(0);
+			for (g = 0; g < 4; g++) m->clut4[g] = (uint32_t)getClut(i * 64 + g * 16, 254) << 16;
+		}
 	}
 	models_ok = (n == NUM_MODELS);
 }
@@ -1030,9 +1056,9 @@ static int model_period(int id, int c) { return (models[id].clip[c][2] | (models
 #define NBK 32
 static void model_draw(int id, int wx, int wy, int wz, int yaw, int clip, int ft, int period, int loop, int lodmode, uint32_t light, int slot) {
 	const Model *m = &models[id]; MATRIX R, M; VECTOR T;
-	int first = m->clip[clip][0], count = m->clip[clip][1], i0 = 0, i1 = 0, t8 = 0, i, nt, zmin = 0x7fffffff, zmax = 0, zscale;
+	int first = m->clip[clip][0], count = m->clip[clip][1], i0 = 0, i1 = 0, t8 = 0, i, nt, zmin = 0x7fffffff, zmax = 0, zscale, nvd = m->nv;
 	int sx[MAXMV], sy[MAXMV], sz[MAXMV], znear = 19; const uint8_t *tri; const int8_t *fa, *fb;      /* near plane 0.3 units, as Cube's hud gun */
-	uint32_t *bk[NBK], col;
+	uint32_t *bk[NBK], col, vc[MAXMV]; int shade = 0, lm[3] = { 0, 0, 0 };
 	int s = isin(yaw), c = icos(yaw), tz;
 	if (!models_ok || count == 0) return;
 	if (period <= 0) period = model_period(id, clip);
@@ -1049,14 +1075,28 @@ static void model_draw(int id, int wx, int wy, int wz, int yaw, int clip, int ft
 	tz = T.vz;
 	if (tz < -400 || tz > (far_cells << 6) + 200 || iabs(T.vx) > tz + 500) return;
 	if (lodmode >= 2) { tri = m->tri0; nt = m->nt0; }                       /* glowing effect: `light` is used as it is */
-	else { int lo = tz > 256, f = fog_at(tz); tri = lo ? m->tri1 : m->tri0; nt = lo ? m->nt1 : m->nt0; if (f < 4) return; light = fog_col(light, f); }
+	else {                                          /* near detail out to 6 cells, far to 12, then distant (monsters) */
+		int f = fog_at(tz);
+		if (f < 4) return;
+		if (tz > 768 && m->nt2) { tri = m->tri2; nt = m->nt2; nvd = m->nv2; }
+		else if (tz > 384) { tri = m->tri1; nt = m->nt1; nvd = m->nv1; }
+		else { tri = m->tri0; nt = m->nt0; }
+		light = fog_col(light, f);
+	}
 	R.m[0][0] = c; R.m[0][1] = 0; R.m[0][2] = -s; R.m[1][0] = 0; R.m[1][1] = 4096; R.m[1][2] = 0; R.m[2][0] = s; R.m[2][1] = 0; R.m[2][2] = c;
 	MulMatrix0((MATRIX *)dc, &R, &M);
+	if (m->nrm && lodmode < 2 && tz <= 768) {           /* (past 12 cells a monster is a few pixels: flat, cheaper) */
+		/* gouraud: a key light from above, a little left of and behind the viewer (view space, x right, y down, z ahead),
+		   brought into model space through the transpose of the model's rotation */
+		static const int lv[3] = { -1434, -3072, -2253 }; int j;
+		for (j = 0; j < 3; j++) lm[j] = (M.m[0][j] * lv[0] + M.m[1][j] * lv[1] + M.m[2][j] * lv[2]) >> 12;
+		shade = 1;
+	}
 	for (i = 0; i < 9; i++) ((int16_t *)M.m)[i] = (((int16_t *)M.m)[i] * m->ms >> 8) * mdl_scale >> 8;
 	M.t[0] = T.vx; M.t[1] = T.vy; M.t[2] = T.vz;
 	gte_SetRotMatrix(&M); gte_SetTransMatrix(&M);
 	fa = m->fr + (first + i0) * m->nv * 3; fb = m->fr + (first + i1) * m->nv * 3;
-	for (i = 0; i < m->nv; i++, fa += 3, fb += 3) {
+	for (i = 0; i < nvd; i++, fa += 3, fb += 3) {
 		SVECTOR v; int16_t xy[2] __attribute__((aligned(4))); int z;
 		if (t8) { v.vx = fa[0] + ((fb[0] - fa[0]) * t8 >> 8); v.vy = fa[1] + ((fb[1] - fa[1]) * t8 >> 8); v.vz = fa[2] + ((fb[2] - fa[2]) * t8 >> 8); }
 		else { v.vx = fa[0]; v.vy = fa[1]; v.vz = fa[2]; }
@@ -1068,6 +1108,12 @@ static void model_draw(int id, int wx, int wy, int wz, int yaw, int clip, int ft
 			else z = 0;
 		}
 		sx[i] = xy[0]; sy[i] = xy[1]; sz[i] = z;
+		if (shade) {           /* 0.5 (facing away) .. 1.125 (facing the light) of the square's light; no divides (36 cycles each) */
+			const int8_t *n = m->nrm + i * 3; int d = (n[0] * lm[0] + n[1] * lm[1] + n[2] * lm[2]) >> 12, k, r, g, b;
+			k = d > 0 ? 176 + ((d * 113) >> 7) : 176 + ((d * 97) >> 8);
+			r = ((light & 255) * k) >> 8; g = (((light >> 8) & 255) * k) >> 8; b = (((light >> 16) & 255) * k) >> 8;
+			vc[i] = (r > 255 ? 255 : r) | ((g > 255 ? 255 : g) << 8) | ((b > 255 ? 255 : b) << 16);
+		}
 		if (z < zmin) zmin = z;
 		if (z > zmax) zmax = z;
 	}
@@ -1087,19 +1133,34 @@ static void model_draw(int id, int wx, int wy, int wz, int yaw, int clip, int ft
 		if ((y0 < VIEW_T && y1 < VIEW_T && y2 < VIEW_T) || (y0 >= VIEW_B && y1 >= VIEW_B && y2 >= VIEW_B)) continue;
 		if ((unsigned)(x0 - CENTERX + 500) > 1000u || (unsigned)(x1 - CENTERX + 500) > 1000u || (unsigned)(x2 - CENTERX + 500) > 1000u ||
 		    (unsigned)(y0 - CENTERY + 250) > 500u || (unsigned)(y1 - CENTERY + 250) > 500u || (unsigned)(y2 - CENTERY + 250) > 500u) continue;   /* too big for the GPU */
+		if (bi < 0) bi = 0;
+		if (bi >= NBK) bi = NBK - 1;
+		if (shade) {                                      /* POLY_GT3, four CLUTs: u0/v0 bit 7 pick the triangle's */
+			int g = (tri[3] >> 7) | ((tri[4] >> 7) << 1);
+			if (nextpri + 40 > endpri) { dropped_polys++; break; }
+			q = (uint32_t *)nextpri; nextpri += 40;
+			q[1] = vc[a] | 0x34000000;
+			q[2] = (x0 & 0xffff) | (y0 << 16); q[3] = (m->tex.uvbase + ((tri[3] & 127) | ((tri[4] & 127) << 8))) | m->clut4[g];
+			q[4] = vc[b];
+			q[5] = (x1 & 0xffff) | (y1 << 16); q[6] = (m->tex.uvbase + (tri[5] | (tri[6] << 8))) | m->tex.tpagew;
+			q[7] = vc[cc];
+			q[8] = (x2 & 0xffff) | (y2 << 16); q[9] = m->tex.uvbase + (tri[7] | (tri[8] << 8));
+			q[0] = (uint32_t)bk[bi] | 1; bk[bi] = q; frame_polys++;      /* link bit 0 (pointers are word aligned): 9-word primitive */
+			continue;
+		}
 		if (nextpri + 32 > endpri) { dropped_polys++; break; }
 		q = (uint32_t *)nextpri; nextpri += 32;
 		q[1] = col;
-		q[2] = (x0 & 0xffff) | (y0 << 16); q[3] = (m->tex.uvbase + (tri[3] | (tri[4] << 8))) | m->tex.clutw;
+		if (m->nrm) q[3] = (m->tex.uvbase + ((tri[3] & 127) | ((tri[4] & 127) << 8))) | m->clut4[(tri[3] >> 7) | ((tri[4] >> 7) << 1)];   /* (four CLUTs) */
+		else q[3] = (m->tex.uvbase + (tri[3] | (tri[4] << 8))) | m->tex.clutw;
+		q[2] = (x0 & 0xffff) | (y0 << 16);
 		q[4] = (x1 & 0xffff) | (y1 << 16); q[5] = (m->tex.uvbase + (tri[5] | (tri[6] << 8))) | (m->tex.tpagew | (tri_add ? 1u << 21 : 0));
 		q[6] = (x2 & 0xffff) | (y2 << 16); q[7] = m->tex.uvbase + (tri[7] | (tri[8] << 8));
-		if (bi < 0) bi = 0;
-		if (bi >= NBK) bi = NBK - 1;
 		q[0] = (uint32_t)bk[bi]; bk[bi] = q; frame_polys++;
 	}
 	for (i = 0; i < NBK; i++) {                           /* nearest bucket first: the list is drawn in reverse */
 		uint32_t *q = bk[i];
-		while (q) { uint32_t *nx = (uint32_t *)q[0]; LINK(slot, q, 7); q = nx; }
+		while (q) { uint32_t w = q[0]; LINK(slot, q, (w & 1) ? 9 : 7); q = (uint32_t *)(w & ~3u); }
 	}
 }
 
@@ -1712,6 +1773,10 @@ void render_frame(void) {
 	gte_SetRotMatrix(&cam);
 	gte_SetTransMatrix(&cam);
 	vx = pl.x; vy = pl.y; vh = pl.z; ssz = world_ssize();
+	{   /* half the view's height is 92 px at PROJ_H 160: 0.52 rad = 340 / 4096 of a turn, plus however far the view is tilted */
+		int a = 340 + (pl.pitch < 0 ? -pl.pitch : pl.pitch);
+		look_down = a >= 1000 ? -1 : (isin(a) << 8) / (icos(a) ? icos(a) : 1);
+	}
 	fwx = -isin(pl.yaw); fwy = icos(pl.yaw); rtx = icos(pl.yaw); rty = isin(pl.yaw);
 	/* can any floor / ceiling be on screen at all? (the bottom / top edge of the view pointing below / above the horizon) */
 	render_floor = ((VIEW_B - VIEW_T) / 2 * cam.m[1][1]) / PROJ_H + cam.m[2][1] > 0;

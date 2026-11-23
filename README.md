@@ -1,7 +1,7 @@
 # Cube PSX
 
 A single-player PlayStation 1 port of **Cube** (Wouter van Oortmerssen, 2001-2005), built with
-[PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK). Version 0.23.2.
+[PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK). Version 0.24.1.
 
 ## Running it
 Boot `cubepsx.cue` in an emulator, or burn `cubepsx.bin/.cue`. Maps, models and sky are files on the disc, so
@@ -18,6 +18,23 @@ Boot `cubepsx.cue` in an emulator, or burn `cubepsx.bin/.cue`. Maps, models and 
 | Triangle / Square | next / previous weapon (fist, pistol, shotgun, chaingun, rockets, rifle) |
 | Start | pause menu (resume, save, options, quit to menu); restart after dying; next map after an exit |
 | Select | automap on / off |
+
+**Fixes** (v0.24.1): the v0.24.0 wall cut-off measured from a wall's near end, so the far part of a long wall could be
+cut while still on screen (black gaps, sky through the walls); it now measures from the farthest the wall can be.
+Carrying a flag no longer stutters: the bots' route map toward a moving carrier was rebuilt whole (4 frames of work in
+one, twice a second); in CTF it is now rebuilt 400 cells a tick into a spare map that is swapped in when done, and every
+route build reads its own copy of the floors instead of calling world_cell.
+
+**Monsters and open areas** (v0.24.0): the monsters are rebuilt. The old conversion cut each one from ~650 triangles to
+110 and its decimation dropped whole pieces (arms, armour plates, the gap between the ogro's belly and legs). Now each
+model keeps every piece (the open rims of md2 parts are held in place while it is simplified) at 240 / 90 / 40
+triangles for near (6 cells), far (12) and distant; the far levels only transform their own vertices. Skins use four
+16-colour palettes per monster, split by UV island (VRAM row 254), and near monsters are gouraud lit from a key light
+over the viewer's shoulder (rest-pose vertex normals) on top of Cube's square light. Monster frames: 20 stored (two
+idle, the third death reuses the first) so the eight models fit in 32 KB more RAM. Open areas: a wall far off gets
+fewer vertical texture repeats, and no part of a wall below the bottom of the view is drawn at all - Facing Cubes'
+cliffs into the abyss (31 cells deep) were most of the frame there; its median view distance in the rig walk went from
+56 to 72 cells (xeno05 63 to 72). The occlusion buffer lives in the scratchpad.
 
 **License and credits** (v0.23.2): `LICENSE.txt` and `CREDITS.txt` go with every download, and `licenses/` holds
 every original readme the game media came with (and the GPL models' original files). In short: the program is an
