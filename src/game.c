@@ -487,7 +487,7 @@ static int in_water(int eyez) { int w = world_water(); return w != NO_WATER && w
 /* ---- monster movement (physics.cpp moveplayer for a monster) ---- */
 /* bodies are boxes (physics.cpp plcollide); a move into another body's box is blocked, but only if it brings the two
    closer, so nothing can get stuck inside something it was already overlapping */
-static int body_blocks(int fx, int fy, int tx, int ty, int r, int ox, int oy) {
+static inline int body_blocks(int fx, int fy, int tx, int ty, int r, int ox, int oy) {
 	int ndx = iabs(ox - tx), ndy = iabs(oy - ty);
 	if (ndx >= r || ndy >= r) return 0;
 	return (ndx > ndy ? ndx : ndy) < (iabs(ox - fx) > iabs(oy - fy) ? iabs(ox - fx) : iabs(oy - fy));
@@ -503,6 +503,7 @@ static int monster_fits(int mi, int x, int y, int *fz) {
 		Monster *o = &mons[j];
 		if (j == mi || !o->alive) continue;
 		r = m->radius + o->radius;
+		if (iabs(o->x - x) >= r || iabs(o->y - y) >= r) continue;       /* (body_blocks' own first test, before the call: most are far) */
 		if (body_blocks(m->x, m->y, x, y, r, o->x, o->y) && iabs(o->z - m->z) < mabove(o) + m->eye) return 0;
 	}
 	return 1;

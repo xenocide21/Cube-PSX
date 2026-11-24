@@ -1,7 +1,7 @@
 # Cube PSX
 
 A single-player PlayStation 1 port of **Cube** (Wouter van Oortmerssen, 2001-2005), built with
-[PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK). Version 0.24.1.
+[PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK). Version 0.25.0.
 
 ## Running it
 Boot `cubepsx.cue` in an emulator, or burn `cubepsx.bin/.cue`. Maps, models and sky are files on the disc, so
@@ -18,6 +18,14 @@ Boot `cubepsx.cue` in an emulator, or burn `cubepsx.bin/.cue`. Maps, models and 
 | Triangle / Square | next / previous weapon (fist, pistol, shotgun, chaingun, rockets, rifle) |
 | Start | pause menu (resume, save, options, quit to menu); restart after dying; next map after an exit |
 | Select | automap on / off |
+
+**Speed** (v0.25.0): about 15% less work per frame, pixel for pixel the same picture and the same game. The test rig
+now has a closer model of the console (`RIG_REAL=1`: multiplies 6 cycles, divides 35, main-RAM reads 4, and a 4 KB
+direct-mapped instruction cache), and by it: the renderer's hot variables, the fog table and the occlusion buffer are in
+the scratchpad; wall() is inlined into render_wall (its 12 arguments and saved registers cost more than its body); its
+divides by the texture height are shifts; the slow path transforms through the GTE; the water's sine is a table; and in
+the game, iabs and body_blocks are inline and monster-against-monster tests reject far bodies first (81 monsters on
+pig06 made that 6,500 calls a tick). Timed walks: pig06 16 -> 18 fps, pig07 22 -> 24.5, wsg1 22 -> 23, cruel01 27 -> 29.
 
 **Fixes** (v0.24.1): the v0.24.0 wall cut-off measured from a wall's near end, so the far part of a long wall could be
 cut while still on screen (black gaps, sky through the walls); it now measures from the farthest the wall can be.

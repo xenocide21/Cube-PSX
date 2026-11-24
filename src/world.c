@@ -177,7 +177,7 @@ static int build_sqrs(uint8_t *after, uint8_t *end) {
 
 #define BODYH (870)   /* eyeheight 3.2 + aboveeye 0.2 (FX) */
 
-int iabs(int v) { return v < 0 ? -v : v; }
+/* (iabs: inline, in cube.h) */
 
 /* lengths of map-space vectors (1/256 cell units).  Across a 256 map a squared length passes 2^31, so long vectors are
    measured at 1/16 precision instead (still far finer than anything that uses them) */

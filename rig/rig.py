@@ -3,7 +3,7 @@
 high-level stand-ins for the SDK's hardware functions, and a software GPU, so frames can be counted and looked at
 without a console.  Time is modelled as instructions x CPI plus GTE command costs; VSync()/hblank timers follow it."""
 import bisect, ctypes, os, struct, subprocess, sys
-from unicorn import Uc, UC_ARCH_MIPS, UC_MODE_MIPS32, UC_MODE_LITTLE_ENDIAN, UC_HOOK_CODE, UC_HOOK_BLOCK, UC_HOOK_MEM_UNMAPPED
+from unicorn import UC_HOOK_MEM_READ, Uc, UC_ARCH_MIPS, UC_MODE_MIPS32, UC_MODE_LITTLE_ENDIAN, UC_HOOK_CODE, UC_HOOK_BLOCK, UC_HOOK_MEM_UNMAPPED
 from unicorn.mips_const import *
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -48,6 +48,16 @@ class Rig:
             uc.mem_write(a, struct.pack('<II', 0x03E00008, 0))
         self.insns = 0
         self.extra = 0.0                     # cycles added by waits and GTE commands
+        self.real = bool(os.environ.get('RIG_REAL')); self.mdcache = {}; self.cur_block = 0; self.pblk = None; self.icache = [-1] * 256
+        if self.real:                        # ... and a read from main RAM stalls (no data cache; the scratchpad does not)
+            def _rd(uc, access, a, size, value, user):
+                self.extra += 4
+                if self.prof_on:                     # (charged to the function of the block being run)
+                    i = bisect.bisect_right(self.faddr, self.cur_block) - 1
+                    name = self.fname[i] if i >= 0 else '?'
+                    self.prof[name] = self.prof.get(name, 0) + 4
+                    if self.pblk is not None: self.pblk[self.cur_block] = self.pblk.get(self.cur_block, 0) + 4
+            uc.hook_add(UC_HOOK_MEM_READ, _rd, begin=0x00000000, end=0x001FFFFF)
         self.last_hblank = 0
         self.frames = 0
         self.frame_log = []                  # (vblank at flip, instructions in frame, prims, pixels)
@@ -61,6 +71,7 @@ class Rig:
         self.on_frame = None
         self.stop_after = None
         self.last_insns = 0
+        self.waited = 0.0; self.last_work = 0.0
         self.resume_skip = False
         self.hole_fill = None
         self.card = {}; self.fds = {}
@@ -170,10 +181,31 @@ class Rig:
     def on_block(self, uc, addr, size, user):
         n = size >> 2
         self.insns += n
+        if self.real:                                  # RIG_REAL=1: multiplies and divides cost what the R3000 takes
+            c = self.mdcache.get(addr)
+            if c is None:
+                c = 0
+                for k in range(n):
+                    w = struct.unpack("<I", self.rd(addr + 4 * k, 4))[0]
+                    if w >> 26 == 0:
+                        fn = w & 63
+                        if fn in (0x18, 0x19): c += 6
+                        elif fn in (0x1A, 0x1B): c += 35
+                self.mdcache[addr] = c
+            if addr & 0x80000000:                      # the 4 KB direct-mapped instruction cache (16-byte lines): a miss refills a line
+                ic = self.icache; a0 = addr & ~15; a1 = (addr + size - 1) & ~15
+                while a0 <= a1:
+                    k = (a0 >> 4) & 255; tg = a0 >> 12
+                    if ic[k] != tg: ic[k] = tg; c += 6
+                    a0 += 16
+            self.extra += c
+        else: c = 0
+        self.cur_block = addr
         if self.prof_on:
             i = bisect.bisect_right(self.faddr, addr) - 1
             name = self.fname[i] if i >= 0 else '?'
-            self.prof[name] = self.prof.get(name, 0) + n
+            self.prof[name] = self.prof.get(name, 0) + n + c
+            if self.pblk is not None: self.pblk[addr] = self.pblk.get(addr, 0) + n + c
 
     def on_unmapped(self, uc, access, addr, size, value, user):
         pc = uc.reg_read(UC_MIPS_REG_PC)
@@ -310,8 +342,9 @@ class Rig:
             d = self.rast.rast_last_drop(); self.drop_info = [d[i] for i in range(8)]
         self.frames += 1
         vb = int(self.cycles() // FRAME)
-        self.frame_log.append((vb, self.insns - self.last_insns, nprim, self.last_pixels, self.last_dropped))
-        self.last_insns = self.insns
+        work = self.cycles() - self.waited
+        self.frame_log.append((vb, self.insns - self.last_insns, nprim, self.last_pixels, self.last_dropped, work - self.last_work))
+        self.last_insns = self.insns; self.last_work = work
         if self.shots is not None:
             self.shots(self)
         if self.on_frame:
@@ -329,7 +362,7 @@ class Rig:
         if mode == 1:
             self.ret(delta); return
         vb = int(self.cycles() // FRAME) + 1
-        self.extra += vb * FRAME - self.cycles()
+        w_ = vb * FRAME - self.cycles(); self.extra += w_; self.waited += w_
         self.last_hblank = int(self.cycles() / HBL)
         self.ret(delta)
 

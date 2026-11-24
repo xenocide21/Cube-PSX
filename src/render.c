@@ -46,14 +46,44 @@
 enum { OT_END, OT_HUD, OT_GUN, OT_WORLD, OT_SKY, OT_LEN };
 
 typedef struct { DISPENV disp; DRAWENV draw; uint32_t ot[OT_LEN]; char p[PACKET_LEN]; } DB;
+/* ---------- the scratchpad (1 KB at 0x1F800000, no wait states; main RAM stalls every load - there is no data cache):
+ * 0x000 the occlusion buffer (512 B), 0x200 the fog table (256 B), 0x300 the walk's and the quad writer's hot variables.
+ * Its contents are undefined at power-on: render_init clears it. */
+typedef struct { char *nextpri, *endpri; int far_cells, view_x, view_y, vh, fwx, fwy, rtx, rty, skirt, ssz, fog_none; uint32_t semi_cmd;
+                 int dbg, hz_on, ang_off, render_floor, render_ceil, sky_needed, water_on, ntref, node_count; uint8_t ang_stamp; } Hot;
+#define HOT ((Hot *)0x1F800300)
+#define nextpri (HOT->nextpri)
+#define endpri (HOT->endpri)
+#define far_cells (HOT->far_cells)
+#define vh (HOT->vh)
+#define VIEW_X (HOT->view_x)
+#define VIEW_Y (HOT->view_y)
+#define fwx (HOT->fwx)
+#define fwy (HOT->fwy)
+#define rtx (HOT->rtx)
+#define rty (HOT->rty)
+#define skirt (HOT->skirt)
+#define ssz (HOT->ssz)
+#define semi_cmd (HOT->semi_cmd)
+#define fog_none (HOT->fog_none)
+#define DBG (HOT->dbg)                  /* DBG, copied in once a frame */
+#define hz_on (HOT->hz_on)
+#define ang_off (HOT->ang_off)
+#define render_floor (HOT->render_floor)
+#define render_ceil (HOT->render_ceil)
+#define sky_needed (HOT->sky_needed)
+#define water_on (HOT->water_on)
+#define ntref (HOT->ntref)
+#define node_count (HOT->node_count)
+#define ang_stamp (HOT->ang_stamp)
+#define fogtab ((uint16_t *)0x1F800200)
 static DB db[2];
 static int dbi;
 static uint32_t *ot;                   /* current ordering table */
-static char *nextpri, *endpri;
 static MATRIX cam;
 static int frame_polys, dropped_polys;
-static int far_cells = 48;             /* adaptive view distance */
-int dbg_far = FAR_MAX;                 /* the rig sets it, with dbg_flags 8 */
+/* far_cells (the adaptive view distance, 48 at the start) lives in the scratchpad: see Hot */
+int dbg_far = FAR_MAX;                 /* the rig sets it, with DBG 8 */
 static int sky_cur = -1;               /* which sky box is loaded: 0 Cube's, 1 space */
 static int underwater;
 
@@ -67,7 +97,12 @@ static void flip(void);
 static void tex_upload(void);
 static void props_tex(void);
 static void sky_for_map(void);
+static int16_t wsintab[1024];            /* the water's sine (every 4th of 4096): two per water vertex, isin() costs ~60 cycles */
+#define WSIN(a) wsintab[((a) & 4095) >> 2]
 void render_init(void) {
+	memset((void *)0x1F800000, 0, 1024);      /* the scratchpad: occlusion buffer, fog table, hot variables */
+	{ int i; for (i = 0; i < 1024; i++) wsintab[i] = isin(i << 2); }
+	far_cells = 48;
 	world_tex_cb = tex_upload;
 	ResetGraph(0);
 	cd_init();
@@ -184,11 +219,12 @@ static void tex_upload(void) {
  * A vertex colour is Cube's own light value: 128 shows the texture as it is and 255 at double brightness, the same x2
  * "overbright" Cube draws the world with.  Fog scales it to black over the last part of the view distance, so nothing
  * pops in at the far edge. */
-static uint16_t fogtab[128];                      /* per cell of distance: 256 = unfogged .. 0 */
+/* fogtab[128] (scratchpad): per cell of distance, 256 = unfogged .. 0 */
 static int fog_far = -1;
 int dbg_flags;                                    /* test rig switches, see node() */
 static int fog_off;                               /* set while drawing the sky */
 static void fog_setup(void) {
+	fog_none = fog_off || (dbg_flags & 32);
 	int i, z0 = far_cells * 5 / 8;
 	if (fog_far == far_cells) return;
 	fog_far = far_cells;
@@ -196,7 +232,7 @@ static void fog_setup(void) {
 }
 static inline int fog_at(int z) {                 /* z in PS units -> 0..256 */
 	int i = z >> 6;
-	if (fog_off || (dbg_flags & 32)) return 256;
+	if (fog_none) return 256;                     /* (fog_off or the rig's no-fog switch, folded each frame and around the sky) */
 	return fogtab[i > 127 ? 127 : i];
 }
 static inline uint32_t fog_col(uint32_t c, int f) {      /* scale a packed r,g,b by f / 256 */
@@ -247,16 +283,17 @@ static int clip_poly(CV *p, int n, int a, int b, int c, int k) {
 	return m;
 }
 
-static uint32_t semi_cmd;              /* 0x02000000 while drawing water: see-through (50/50), and no 1-pixel growth */
+/* semi_cmd: 0x02000000 while drawing water: see-through (50/50), and no 1-pixel growth (scratchpad) */
 
 /* The exact but slow way to draw a world polygon (n = 3 or 4 corners, in cyclic order): view-space clip, then project. */
 static void poly_slow(const SVECTOR *const *v, int n, const uint16_t *uv, const TexInfo *t, const uint32_t *lt, int slot) {
 	CV p[10]; int i, zs = 0, f, sx[10], sy[10], out = 0, clipped = 0, tu[10], tv[10]; uint32_t col[10];
 	for (i = 0; i < n; i++) {
-		const SVECTOR *s = v[i];
-		p[i].x = (((cam.t[0] << 12) + cam.m[0][0] * s->vx + cam.m[0][1] * s->vy + cam.m[0][2] * s->vz) >> 12) << 4;
-		p[i].y = (((cam.t[1] << 12) + cam.m[1][0] * s->vx + cam.m[1][1] * s->vy + cam.m[1][2] * s->vz) >> 12) << 4;
-		p[i].z = (((cam.t[2] << 12) + cam.m[2][0] * s->vx + cam.m[2][1] * s->vy + cam.m[2][2] * s->vz) >> 12) << 4;
+		int mac[3];
+		/* view space by the GTE (it holds the camera matrix whenever the world or the sky is drawn): MAC1-3 after RTPS are
+		   (TR << 12 + R V) >> 12, exactly what nine multiplies here used to compute */
+		gte_ldv0(v[i]); gte_rtps(); gte_stlvnl(mac);
+		p[i].x = mac[0] << 4; p[i].y = mac[1] << 4; p[i].z = mac[2] << 4;
 		p[i].u = (uv[i] & 255) << 4; p[i].v = (uv[i] >> 8) << 4;
 		p[i].r = lt[i] & 255; p[i].g = (lt[i] >> 8) & 255; p[i].b = (lt[i] >> 16) & 255;
 		if (p[i].z < NEARZ << 4) out |= 1;
@@ -427,12 +464,12 @@ slow:
 }
 
 /* ---------- world geometry: Cube's rendercubes.cpp, in PS1 terms ---------- */
-static int vx, vy, vh;                 /* viewer position and eye height (FX) */
+/* VIEW_X, VIEW_Y, vh: viewer position and eye height (FX) - scratchpad */
 static int look_down = -1;             /* steepest visible downward slope, x256 (-1 = straight down is in view: no limit) */
-static int fwx, fwy, rtx, rty;         /* forward and right unit vectors on the map (4.12) */
-static int render_floor, render_ceil, sky_needed;
-static int skirt;                      /* world-space overlap (PS units) for the square being drawn: about 1.5 pixels at its distance */
-static int ssz;                        /* map size in cells */
+/* fwx, fwy, rtx, rty: forward and right unit vectors on the map (4.12) - scratchpad */
+/* render_floor, render_ceil, sky_needed: scratchpad */
+/* skirt: world-space overlap (PS units) for the square being drawn, about 1.5 pixels at its distance - scratchpad */
+/* ssz: map size in cells - scratchpad */
 
 static inline const TexInfo *texof(int slot) { return texinfo[slot].ok ? &texinfo[slot] : (const TexInfo *)0; }
 #define UV(u, v) ((uint16_t)((u) | ((v) << 8)))
@@ -458,9 +495,9 @@ static void flat(int tex, int x, int y, int size, int hs, int ht, int hu, int hv
 
 /* wall from (x1,y1) to (x2,y2) (level-0 cell coordinates; `size` = length in cells along the map).
  * Bottom / top heights at each end in quarter cells, l1 / l2 = light at each end.  Texture runs as in Cube's render_square. */
-static void wall(int tex, int x1, int y1, int x2, int y2, int size, int b1, int b2, int t1, int t2, uint32_t l1, uint32_t l2) {
+static inline __attribute__((always_inline)) void wall(int tex, int x1, int y1, int x2, int y2, int size, int b1, int b2, int t1, int t2, uint32_t l1, uint32_t l2) {
 	const TexInfo *t; SVECTOR a, b, c, d; uint16_t uv[4]; uint32_t l[4];
-	int u0 = 0, u1 = 127, th4;
+	int u0 = 0, u1 = 127, th4, ts, vs;
 	if (b1 >= t1 && b2 >= t2) return;
 	if (tex == 0) { sky_needed = 1; return; }
 	t = texof(tex);
@@ -476,13 +513,14 @@ static void wall(int tex, int x1, int y1, int x2, int y2, int size, int b1, int 
 		u0 = ((along & ((1 << t->lw) - 1)) * 128) >> t->lw; u1 = u0 + ((size * 128) >> t->lw) - 1;
 	}
 	th4 = 4 << t->lh;                                   /* texture tile height in quarter cells */
+	ts = t->lh + 2; vs = 5 - t->lh;                     /* th4 = 1 << ts and 128 / th4 = 1 << vs (tiles are 1..16 cells: lh <= 4): shifts, not divides */
 	if (b1 == b2 && t1 == t2) {                         /* level wall: one quad per vertical repeat of the texture */
-		int top = t1, segs = 0, cap, dx = iabs((x1 << 8) - vx), dy = iabs((y1 << 8) - vy), dd = (dx > dy ? dx : dy) >> 8;
+		int top = t1, segs = 0, cap, dx = iabs((x1 << 8) - VIEW_X), dy = iabs((y1 << 8) - VIEW_Y), dd = (dx > dy ? dx : dy) >> 8;
 		/* a far wall gets fewer repeats, the last one stretched over the rest: the cliffs that drop into Facing Cubes' abyss
 		   (31 cells deep, a dozen repeats each) cost more than everything else in view, and far off the fog hides the stretch */
 		cap = dd < 10 ? 12 : dd < 20 ? 4 : 2;
-		if (dbg_flags & 256) cap = 12;                  /* test rig: walls as before (A/B checks) */
-		if (look_down >= 0 && !(dbg_flags & 768)) {      /* (rig: 512 = only this off) */
+		if (DBG & 256) cap = 12;                  /* test rig: walls as before (A/B checks) */
+		if (look_down >= 0 && !(DBG & 768)) {      /* (rig: 512 = only this off) */
 			/* nothing below the bottom of the view can show.  The view reaches lowest at the wall's FAR end, so measure from the
 			   farthest any of it can be: its near end plus its length, times 1.5 for a diagonal (the cell distance is the larger
 			   axis only).  Facing Cubes' cliffs are 31 cells deep; seen from a walkway most of that is off screen */
@@ -490,11 +528,11 @@ static void wall(int tex, int x1, int y1, int x2, int y2, int size, int b1, int 
 			if (lowest > b1) { if (lowest >= t1) return; b1 = b2 = lowest; }
 		}
 		while (top > b1) {
-			int idx = top > 0 ? (top - 1) / th4 : -((-top + th4) / th4), tile_top = (idx + 1) * th4, tile_bot = idx * th4;
+			int idx = top > 0 ? (top - 1) >> ts : -((-top + th4) >> ts), tile_top = (idx + 1) << ts, tile_bot = idx << ts;
 			int lo = tile_bot > b1 ? tile_bot : b1, vt, vb;
 			if (++segs >= cap) lo = b1;
-			vt = ((tile_top - top) * 128) / th4;
-			vb = ((tile_top - lo) * 128) / th4 - 1;
+			vt = (tile_top - top) << vs;
+			vb = ((tile_top - lo) << vs) - 1;
 			if (vb > 127) vb = 127;
 			if (vb < vt) vb = vt;
 			uv[0] = UV(u0, vt); uv[1] = UV(u1, vt); uv[2] = UV(u0, vb); uv[3] = UV(u1, vb);
@@ -503,9 +541,9 @@ static void wall(int tex, int x1, int y1, int x2, int y2, int size, int b1, int 
 			top = lo;
 		}
 	} else {                                            /* sloping top or bottom (next to a height field): a single quad */
-		int hi = t1 > t2 ? t1 : t2, idx = hi > 0 ? (hi - 1) / th4 : -((-hi + th4) / th4), tile_top = (idx + 1) * th4, vv[4], i;
+		int hi = t1 > t2 ? t1 : t2, idx = hi > 0 ? (hi - 1) >> ts : -((-hi + th4) >> ts), tile_top = (idx + 1) << ts, vv[4], i;
 		vv[0] = tile_top - t1; vv[1] = tile_top - t2; vv[2] = tile_top - b1; vv[3] = tile_top - b2;
-		for (i = 0; i < 4; i++) { vv[i] = (vv[i] * 128) / th4; if (vv[i] > 127) vv[i] = 127; if (vv[i] < 0) vv[i] = 0; }
+		for (i = 0; i < 4; i++) { vv[i] = vv[i] << vs; if (vv[i] > 127) vv[i] = 127; if (vv[i] < 0) vv[i] = 0; }
 		uv[0] = UV(u0, vv[0]); uv[1] = UV(u1, vv[1]); uv[2] = UV(u0, vv[2]); uv[3] = UV(u1, vv[3]);
 		a.vy = -t1 * 16 - skirt; b.vy = -t2 * 16 - skirt; c.vy = -b1 * 16 + skirt; d.vy = -b2 * 16 + skirt;
 		wquad(&a, &b, &c, &d, uv, t, l, OT_WORLD);
@@ -583,17 +621,17 @@ static int issemi(int mip, int x, int y, int x1, int y1, int x2, int y2) {
 }
 
 static void things_at(int m, int x, int y);
-static int ntref;
+/* ntref: scratchpad */
 
 /* ---------- water (rendercubes.cpp renderwater) ----------
  * Cube draws one see-through surface 0.3 units under the water level over every square whose floor is below it, its
  * corners bobbing on sin(x*y*0.1 + t/300ms) * 0.2 units.  Here each such square gets its own quad as it is walked:
  * after its walls and floor, before what stands on it - so it covers what is under water behind it and nearer
  * geometry still covers it. */
-static int water_on, water_h, water_t1;          /* surface height (PS units, y up), wave phase */
-static int water_ph(int x, int y) { return -(water_h - (isin((x * y * 65 + water_t1) & 4095) * 13 >> 12)); }
+static int water_h, water_t1;             /* (water_on: scratchpad) */          /* surface height (PS units, y up), wave phase */
+static int water_ph(int x, int y) { return -(water_h - (WSIN(x * y * 65 + water_t1) * 13 >> 12)); }
 static uint32_t water_lt(int x, int y) {         /* a little shimmer in the light too */
-	int v = 150 + (isin((x * 450 + y * 330 + water_t1 * 2) & 4095) * 20 >> 12);
+	int v = 150 + (WSIN(x * 450 + y * 330 + water_t1 * 2) * 20 >> 12);
 	return v | (v << 8) | (v << 16);
 }
 static void water_square(int X, int Y, int size) {
@@ -694,7 +732,7 @@ static void render_square(int m, int xx, int yy, const Sqr *s) {
 		if (ws == h1) { px = X; py = topleft ? Y + size : Y; } else { px = X + size; py = topleft ? Y : Y + size; }
 		{
 			int ex = (bx - ax), ey = (by - ay);
-			int sp = ex * (py - ay) - ey * (px - ax), sv = ex * ((vy >> 4) - (ay << 4)) - ey * ((vx >> 4) - (ax << 4));
+			int sp = ex * (py - ay) - ey * (px - ax), sv = ex * ((VIEW_Y >> 4) - (ay << 4)) - ey * ((VIEW_X >> 4) - (ax << 4));
 			if ((sp > 0) == (sv > 0)) render_wall(wo, ws, ax, ay, bx, by, size, e1, e2);
 		}
 		if (topleft) {
@@ -708,16 +746,16 @@ static void render_square(int m, int xx, int yy, const Sqr *s) {
 nocorner:
 	if (normalwall) {
 		int inner = xx != sz - 1 && yy != sz - 1, sol = s->type == SOLID_T;
-		if (vx < (X << 8) && xx != 0 && yy != sz - 1 && z->type != SOLID_T && (!sol || z->type != CORNER_T)
+		if (VIEW_X < (X << 8) && xx != 0 && yy != sz - 1 && z->type != SOLID_T && (!sol || z->type != CORNER_T)
 		    && (z->type != SEMISOLID_T || issemi(m, xx - 1, yy, 1, 0, 1, 1)))
 			render_wall(s, z, X, Y, X, Y + size, size, s, v);
-		if (vx > ((X + size) << 8) && inner && t->type != SOLID_T && (!sol || t->type != CORNER_T)
+		if (VIEW_X > ((X + size) << 8) && inner && t->type != SOLID_T && (!sol || t->type != CORNER_T)
 		    && (t->type != SEMISOLID_T || issemi(m, xx + 1, yy, 0, 0, 0, 1)))
 			render_wall(s, t, X + size, Y, X + size, Y + size, size, t, u);
-		if (vy < (Y << 8) && yy != 0 && xx != sz - 1 && w->type != SOLID_T && (!sol || w->type != CORNER_T)
+		if (VIEW_Y < (Y << 8) && yy != 0 && xx != sz - 1 && w->type != SOLID_T && (!sol || w->type != CORNER_T)
 		    && (w->type != SEMISOLID_T || issemi(m, xx, yy - 1, 0, 1, 1, 1)))
 			render_wall(s, w, X, Y, X + size, Y, size, s, t);
-		if (vy > ((Y + size) << 8) && inner && v->type != SOLID_T && (!sol || v->type != CORNER_T)
+		if (VIEW_Y > ((Y + size) << 8) && inner && v->type != SOLID_T && (!sol || v->type != CORNER_T)
 		    && (v->type != SEMISOLID_T || issemi(m, xx, yy + 1, 0, 0, 1, 0)))
 			render_wall(s, v, X, Y + size, X + size, Y + size, size, v, u);
 	}
@@ -730,7 +768,7 @@ nocorner:
 /* the occlusion buffer is read for nearly every square the walk visits: it lives in the 1 KB scratchpad, which answers at once
    where main RAM stalls the CPU on every load (the PlayStation has no data cache).  Nothing else uses the scratchpad. */
 #define occ ((uint32_t *)0x1F800000)
-static int node_count;                         /* test rig: 1 = no occlusion culling, 2 = no merged squares, 4 = log visited squares, 8 = fixed view distance, 16 = no monsters / items */
+/* node_count: scratchpad.  test rig: 1 = no occlusion culling, 2 = no merged squares, 4 = log visited squares, 8 = fixed view distance, 16 = no monsters / items */
 void __attribute__((noipa, used)) dbg_log(int a, int b, int c, int d) { (void)a; (void)b; (void)c; (void)d; __asm__ volatile(""); }
 
 /* per-frame cache: the view angle of each map lattice point, for a window of AW x AW points around the viewer (the walk
@@ -738,8 +776,8 @@ void __attribute__((noipa, used)) dbg_log(int a, int b, int c, int d) { (void)a;
 #define AW 167                       /* covers FAR_MAX + 8 cells either way, with slack */
 #define AST 192                      /* row stride: x*192 is two shifts and an add */
 static int16_t angc[AW * AST];
-static uint8_t angs[AW * AST], ang_stamp;
-static int ang_off;                  /* index of map lattice point (x,y) = y*AST + x - ang_off */
+static uint8_t angs[AW * AST];               /* (ang_stamp: scratchpad) */
+/* ang_off (scratchpad): index of map lattice point (x,y) = y*AST + x - ang_off */
 static int ang_ox, ang_oy;
 _Static_assert(AW / 2 >= FAR_MAX + 8 + 2, "angle window too small");
 static int angle_of(int f, int l) {            /* direction (forward f, right l) -> angle, 4096 = full turn, 0 = straight ahead, + = right */
@@ -778,10 +816,10 @@ static inline void occ_mark(int lo, int hi) {
    ((height - eye) * 256 / distance, FX).  Anything farther that stays under it is skipped, with all it holds. */
 #define HZ_N (OCC_N / 4)
 static int32_t hz[HZ_N];
-static int hz_on;
+/* hz_on: scratchpad */
 static void hz_setup(void) {
 	int i;
-	hz_on = world_htop[0] && sky_cur == 1 && !(dbg_flags & 1) && !(dbg_flags & 64);     /* the open (space) map: Cube's rooms gain nothing, at a 10% cost */
+	hz_on = world_htop[0] && sky_cur == 1 && !(DBG & 1) && !(DBG & 64);     /* the open (space) map: Cube's rooms gain nothing, at a 10% cost */
 	for (i = 0; i < HZ_N; i++) hz[i] = -0x7fffffff;
 }
 static uint8_t tblk[32 * 32], tblk_stamp;
@@ -818,7 +856,7 @@ static void occ_setup(void) {
 	for (i = 0; i < OCC_N / 32; i++) occ[i] = 0;
 	hz_setup();
 	if (++ang_stamp == 0) { memset(angs, 0, sizeof(angs)); ang_stamp = 1; }
-	ang_ox = (vx >> 8) - AW / 2; ang_oy = (vy >> 8) - AW / 2; ang_off = ang_oy * AST + ang_ox;
+	ang_ox = (VIEW_X >> 8) - AW / 2; ang_oy = (VIEW_Y >> 8) - AW / 2; ang_off = ang_oy * AST + ang_ox;
 	if (half >= 2000) return;
 	occ_mark(0, 2048 - half - 1); occ_mark(2048 + half + 1, OCC_N - 1);          /* everything outside the view counts as covered */
 }
@@ -837,14 +875,14 @@ static inline int node_leaf_ok(const Sqr *s, int m, int dist) {      /* may this
 static void node(int m, int x, int y) {
 	const Sqr *s = &wmip[m][y * (ssz >> m) + x];
 	int x0 = x << (m + 8), y0 = y << (m + 8), sz = 256 << m, x1 = x0 + sz, y1 = y0 + sz;
-	int inside = vx >= x0 && vx < x1 && vy >= y0 && vy < y1, dist = 0, lo = 0, hi = 0, wrap = 0, dnear = 0, dfar = 0;
+	int inside = VIEW_X >= x0 && VIEW_X < x1 && VIEW_Y >= y0 && VIEW_Y < y1, dist = 0, lo = 0, hi = 0, wrap = 0, dnear = 0, dfar = 0;
 	node_count++;
 	if (!inside) {
 		int ax, ay, bx, by, dx, dy, a1, a2, fax, fay, fbx, fby;
 		/* nearest distance, and the two silhouette corners as seen from the viewer */
-		if (vx < x0) { dx = x0 - vx; if (vy < y0) { dy = y0 - vy; ax = x1; ay = y0; bx = x0; by = y1; } else if (vy >= y1) { dy = vy - y1; ax = x0; ay = y0; bx = x1; by = y1; } else { dy = 0; ax = x0; ay = y0; bx = x0; by = y1; } }
-		else if (vx >= x1) { dx = vx - x1; if (vy < y0) { dy = y0 - vy; ax = x0; ay = y0; bx = x1; by = y1; } else if (vy >= y1) { dy = vy - y1; ax = x1; ay = y0; bx = x0; by = y1; } else { dy = 0; ax = x1; ay = y0; bx = x1; by = y1; } }
-		else { dx = 0; if (vy < y0) { dy = y0 - vy; ax = x0; ay = y0; bx = x1; by = y0; } else { dy = vy - y1; ax = x0; ay = y1; bx = x1; by = y1; } }
+		if (VIEW_X < x0) { dx = x0 - VIEW_X; if (VIEW_Y < y0) { dy = y0 - VIEW_Y; ax = x1; ay = y0; bx = x0; by = y1; } else if (VIEW_Y >= y1) { dy = VIEW_Y - y1; ax = x0; ay = y0; bx = x1; by = y1; } else { dy = 0; ax = x0; ay = y0; bx = x0; by = y1; } }
+		else if (VIEW_X >= x1) { dx = VIEW_X - x1; if (VIEW_Y < y0) { dy = y0 - VIEW_Y; ax = x0; ay = y0; bx = x1; by = y1; } else if (VIEW_Y >= y1) { dy = VIEW_Y - y1; ax = x1; ay = y0; bx = x0; by = y1; } else { dy = 0; ax = x1; ay = y0; bx = x1; by = y1; } }
+		else { dx = 0; if (VIEW_Y < y0) { dy = y0 - VIEW_Y; ax = x0; ay = y0; bx = x1; by = y0; } else { dy = VIEW_Y - y1; ax = x0; ay = y1; bx = x1; by = y1; } }
 		dist = dx > dy ? dx + (dy >> 1) : dy + (dx >> 1);
 		fax = ax; fay = ay; fbx = bx; fby = by;
 		{
@@ -857,16 +895,16 @@ static void node(int m, int x, int y) {
 				if ((unsigned)wbx >= AW || (unsigned)wby >= AW) ib = -1;
 			}
 			if (ia >= 0 && angs[ia] == ang_stamp) a1 = angc[ia];
-			else { ax -= vx; ay -= vy; a1 = angle_of((ax * fwx + ay * fwy) >> 12, (ax * rtx + ay * rty) >> 12); if (ia >= 0) { angc[ia] = a1; angs[ia] = ang_stamp; } }
+			else { ax -= VIEW_X; ay -= VIEW_Y; a1 = angle_of((ax * fwx + ay * fwy) >> 12, (ax * rtx + ay * rty) >> 12); if (ia >= 0) { angc[ia] = a1; angs[ia] = ang_stamp; } }
 			if (ib >= 0 && angs[ib] == ang_stamp) a2 = angc[ib];
-			else { bx -= vx; by -= vy; a2 = angle_of((bx * fwx + by * fwy) >> 12, (bx * rtx + by * rty) >> 12); if (ib >= 0) { angc[ib] = a2; angs[ib] = ang_stamp; } }
+			else { bx -= VIEW_X; by -= VIEW_Y; a2 = angle_of((bx * fwx + by * fwy) >> 12, (bx * rtx + by * rty) >> 12); if (ib >= 0) { angc[ib] = a2; angs[ib] = ang_stamp; } }
 		}
 		if (a1 > a2) { int tt = a1; a1 = a2; a2 = tt; }
 		lo = a1 + 2048; hi = a2 + 2048;
-		if (a2 - a1 > 2048) { wrap = 1; if (!(dbg_flags & 1) && !occ_open(hi - 1, OCC_N - 1) && !occ_open(0, lo + 1)) return; }
-		else if (!(dbg_flags & 1) && !occ_open(lo - 1, hi + 1)) return;
+		if (a2 - a1 > 2048) { wrap = 1; if (!(DBG & 1) && !occ_open(hi - 1, OCC_N - 1) && !occ_open(0, lo + 1)) return; }
+		else if (!(DBG & 1) && !occ_open(lo - 1, hi + 1)) return;
 		{   /* under the horizon of nearer ground? (true distances: at least the larger offset, at most a + b/2) */
-			int fx = vx - x0 > x1 - vx ? vx - x0 : x1 - vx, fy = vy - y0 > y1 - vy ? vy - y0 : y1 - vy;
+			int fx = VIEW_X - x0 > x1 - VIEW_X ? VIEW_X - x0 : x1 - VIEW_X, fy = VIEW_Y - y0 > y1 - VIEW_Y ? VIEW_Y - y0 : y1 - VIEW_Y;
 			if (fx < 0) fx = -fx;
 			if (fy < 0) fy = -fy;
 			dnear = dx > dy ? dx : dy; dfar = fx > fy ? fx + (fy >> 1) : fy + (fx >> 1);
@@ -900,21 +938,21 @@ static void node(int m, int x, int y) {
 	/* far away, a 2x2 of open sky-roofed ground whose heights differ by one unit (Facing Cubes' ramps) is drawn as one square
 	   at the lower height: past 28 cells a unit is a pixel or two, and the ramps would otherwise be all single cells */
 	int far_merge = m == 1 && s->defer && s->type == SPACE_T && s->ctex == 0 && dist > (28 << 8) && hz_on
-	                && world_htop[1][y * (ssz >> 1) + x] - s->floor <= 1 && !(dbg_flags & 2);
-	if (m > 0 && s->type != CORNER_T && !far_merge && (s->defer || inside || (dbg_flags & 2) || !node_leaf_ok(s, m, dist))) {
-		int cx = x * 2, cy = y * 2, ix = vx >= ((cx + 1) << (m + 7)), iy = vy >= ((cy + 1) << (m + 7));
+	                && world_htop[1][y * (ssz >> 1) + x] - s->floor <= 1 && !(DBG & 2);
+	if (m > 0 && s->type != CORNER_T && !far_merge && (s->defer || inside || (DBG & 2) || !node_leaf_ok(s, m, dist))) {
+		int cx = x * 2, cy = y * 2, ix = VIEW_X >= ((cx + 1) << (m + 7)), iy = VIEW_Y >= ((cy + 1) << (m + 7));
 		node(m - 1, cx + ix, cy + iy);
 		node(m - 1, cx + (ix ^ 1), cy + iy);
 		node(m - 1, cx + ix, cy + (iy ^ 1));
 		node(m - 1, cx + (ix ^ 1), cy + (iy ^ 1));
 	} else {
-		if (dbg_flags & 4) dbg_log(m | (s->type << 8) | (wrap << 16), x, y, (lo & 0xffff) | (hi << 16));
-		skirt = ((dist + (384 << m)) >> 2) / 100 + 1;
+		if (DBG & 4) dbg_log(m | (s->type << 8) | (wrap << 16), x, y, (lo & 0xffff) | (hi << 16));
+		skirt = ((((dist + (384 << m)) >> 2) * 5243) >> 19) + 1;      /* (n / 100 exactly, for n < 43699: no divide) */
 		render_square(m, x, y, s);
 		if (hz_on && !inside && !wrap && s->type == SPACE_T && s->ftex != 0) {     /* its ground now hides what is under it (plain floors only: a heightfield surface is not where its cell says) */
 			int dh = s->floor * 256 - vh;
 			hz_raise(lo, hi, dh > 0 ? hz_slope(dh, dfar) : hz_slope(dh, dnear));
-			if (dbg_flags & 128) dbg_log(0x1000 | m, x, y, (lo & 0xffff) | (hi << 16));
+			if (DBG & 128) dbg_log(0x1000 | m, x, y, (lo & 0xffff) | (hi << 16));
 		}
 		if (m <= 2) {                            /* the automap remembers what you have seen up close */
 			int cx = x << m, cy = y << m;
@@ -959,7 +997,7 @@ static void draw_sky(void) {
 	enum { N = 4, D = 1200 };                       /* 4x4 quads per face: the GPU maps textures affinely, so big quads would warp */
 	int f, k, cx = pl.x >> 2, cy = -(pl.z >> 2), cz = pl.y >> 2, gx, gy;
 	if (!sky_ok) return;
-	fog_off = 1;
+	fog_off = 1; fog_none = 1;
 	for (f = 0; f < 6; f++) {
 		const int8_t (*c)[3] = sky_faces[f];
 		for (gy = 0; gy < N; gy++) for (gx = 0; gx < N; gx++) {
@@ -979,7 +1017,7 @@ static void draw_sky(void) {
 			{ static const uint32_t skyl[4] = { 0x808080, 0x808080, 0x808080, 0x808080 }; wquad(&v[0], &v[1], &v[2], &v[3], uv, &skytex[f], skyl, OT_SKY); }
 		}
 	}
-	fog_off = 0;
+	fog_off = 0; fog_none = (DBG & 32) != 0;
 }
 
 /* ---------- 3D models (MD2 converted by tools/mkmodel.py) ---------- */
@@ -1274,7 +1312,7 @@ static uint8_t tdrawn[TID_FLAG + 3];                  /* (TID_FLAG + 2: King of 
 /* (tblk, tblk_stamp: this frame's 8x8-cell blocks that hold something - declared with the horizon) */
 static void thing_add(int id, int x, int y, int rad) {
 	int x0 = (x - rad) >> 8, x1 = (x + rad) >> 8, y0 = (y - rad) >> 8, y1 = (y + rad) >> 8, cx, cy;
-	if (iabs(x - vx) > (far_cells << 8) || iabs(y - vy) > (far_cells << 8)) return;
+	if (iabs(x - VIEW_X) > (far_cells << 8) || iabs(y - VIEW_Y) > (far_cells << 8)) return;
 	tdrawn[id] = 0;
 	for (cy = y0 >> 3; cy <= y1 >> 3; cy++) for (cx = x0 >> 3; cx <= x1 >> 3; cx++) if ((unsigned)cx < 32 && (unsigned)cy < 32) tblk[cy * 32 + cx] = tblk_stamp;
 	for (cy = y0; cy <= y1; cy++) for (cx = x0; cx <= x1; cx++) {
@@ -1290,7 +1328,7 @@ static void things_register(void) {
 	int i;
 	ntref = 0;
 	if (++tblk_stamp == 0) { memset(tblk, 0, sizeof(tblk)); tblk_stamp = 1; }
-	th_ox = (vx >> 8) - TW / 2; th_oy = (vy >> 8) - TW / 2;
+	th_ox = (VIEW_X >> 8) - TW / 2; th_oy = (VIEW_Y >> 8) - TW / 2;
 	for (i = 0; i < nmons; i++) {
 		Monster *m = &mons[i];
 		if (!m->alive && game_ticks - m->animt0 > CORPSE_TICKS) continue;      /* corpses vanish after a few seconds */
@@ -1740,10 +1778,11 @@ static void draw_hud(void) {
 int render_view_cells(void) { return far_cells; }
 
 void render_frame(void) {
+	DBG = dbg_flags;                              /* (the rig's switches, for this frame) */
 	SVECTOR rot; VECTOR tpos; int t0;
 	/* hold 30 fps: the last frame's build time (game logic + drawing, in scanlines; 526 = two vblanks) steers the view distance */
-	if (dbg_flags & 32) far_cells = 250;       /* test rig: no distance limit, no fog */
-	else if (dbg_flags & 8) far_cells = dbg_far;             /* test rig: a fixed view distance */
+	if (DBG & 32) far_cells = 250;       /* test rig: no distance limit, no fog */
+	else if (DBG & 8) far_cells = dbg_far;             /* test rig: a fixed view distance */
 	else {
 		int budget = FRAME_VBLANKS * 263;
 		if (build_hb > budget || dropped_polys) far_cells = far_cells * (budget - 60) / (build_hb > budget ? build_hb : budget + 60);   /* missed: cut in proportion */
@@ -1754,7 +1793,7 @@ void render_frame(void) {
 	{   /* under water: the view closes in (Cube shortens the fog to an eighth) */
 		int w = world_water();
 		underwater = w != NO_WATER && pl.z < w * 256 - 77 && menu_world_visible();
-		if (underwater && far_cells > 24 && !(dbg_flags & 40)) far_cells = 24;
+		if (underwater && far_cells > 24 && !(DBG & 40)) far_cells = 24;
 	}
 	fog_setup();
 	{
@@ -1772,7 +1811,7 @@ void render_frame(void) {
 	TransMatrix(&cam, &tpos);
 	gte_SetRotMatrix(&cam);
 	gte_SetTransMatrix(&cam);
-	vx = pl.x; vy = pl.y; vh = pl.z; ssz = world_ssize();
+	VIEW_X = pl.x; VIEW_Y = pl.y; vh = pl.z; ssz = world_ssize();
 	{   /* half the view's height is 92 px at PROJ_H 160: 0.52 rad = 340 / 4096 of a turn, plus however far the view is tilted */
 		int a = 340 + (pl.pitch < 0 ? -pl.pitch : pl.pitch);
 		look_down = a >= 1000 ? -1 : (isin(a) << 8) / (icos(a) ? icos(a) : 1);
@@ -1789,7 +1828,7 @@ void render_frame(void) {
 	if (automap_on && menu_hud_visible()) { draw_automap(); diag_world = hb_now() - t0; goto ui; }
 #ifndef NO_WORLD
 	occ_setup();
-	if (!(dbg_flags & 16)) things_register();
+	if (!(DBG & 16)) things_register();
 	node(world_sfactor, 0, 0);
 	things_clear();
 #endif

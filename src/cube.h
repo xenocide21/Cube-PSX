@@ -318,7 +318,7 @@ int  render_view_cells(void);      /* the view distance right now, in cells (fog
 int isqrt(int v);
 int vlen3(int dx, int dy, int dz);    /* overflow-safe vector lengths (world.c) */
 int vlen2(int dx, int dy);
-int iabs(int v);
+static inline int iabs(int v) { return v < 0 ? -v : v; }
 
 #define NUM_MAPS 27
 extern const char *map_names[NUM_MAPS];
