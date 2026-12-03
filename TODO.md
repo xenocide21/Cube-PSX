@@ -20,9 +20,11 @@ a fixed view distance: cycles per frame and pixels that differ) and `RIG_REAL=1 
    the colour into the light colour matrix, the square's light as the background colour, and use NCCS (or NCDS, which
    also applies fog in the same command) on each vertex normal; NCT variants do three vertices at once.
 
-3. **Back-face test in hardware (NCLIP).** Triangles and quads are tested for facing the camera in C from the
-   projected points (`(x1-x0)*(y2-y0) - (x2-x0)*(y1-y0)`). NCLIP does that cross product from the screen XY registers
-   right after RTPT, with no loads - in `model_draw` (240-triangle monsters) and `wtri`.
+3. **Back-face test in hardware (NCLIP).** Only `model_draw` tests triangles for facing the camera, in C from the
+   projected points (`(x1-x0)*(y2-y0) - (x2-x0)*(y1-y0)`, render.c ~line 1169); world faces need no test (the walk
+   only draws faces that look at the camera). Vertices there are projected one at a time and stored, so NCLIP would
+   mean loading three screen positions back into SXY0-2 per triangle - possibly no faster than two multiplies.
+   Measure; it only pays if monster triangles are reorganised to project and test three vertices at a time.
 
 4. **The first-person gun through the GTE (RTPT / MVMVA).** `gun_draw` projects every vertex in software with two
    divides each (~35 cycles apiece). Load the gun's matrix and its own projection distance (GUN_H) with SetGeomScreen
